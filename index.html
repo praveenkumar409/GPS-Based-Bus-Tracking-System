@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Bus Tracking System</title>
+
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+  />
+
+  <style>
+    * { box-sizing: border-box; }
+
+    html, body {
+      height: 100%;
+      margin: 0;
+      font-family: Arial, sans-serif;
+    }
+
+    #map {
+      width: 100%;
+      height: 100%;
+      min-height: 350px;
+    }
+
+    #panel {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      z-index: 1000;
+      width: min(290px, calc(100vw - 24px));
+      padding: 14px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.96);
+      box-shadow: 0 2px 14px rgba(0, 0, 0, 0.22);
+    }
+
+    #panel h2 {
+      margin: 0 0 12px;
+      font-size: 19px;
+    }
+
+    .info {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      margin: 8px 0;
+      font-size: 14px;
+    }
+
+    .info span {
+      text-align: right;
+      overflow-wrap: anywhere;
+    }
+
+    #status {
+      margin-top: 10px;
+      padding-top: 9px;
+      border-top: 1px solid #ddd;
+      color: #555;
+      font-size: 12px;
+      line-height: 1.4;
+    }
+
+    @media (max-width: 480px) {
+      #panel { top: 8px; left: 8px; padding: 11px; }
+      #panel h2 { font-size: 17px; }
+      .info { font-size: 13px; }
+    }
+  </style>
+</head>
+
+<body>
+  <section id="panel" aria-live="polite">
+    <h2>🚌 Bus Tracker</h2>
+
+    <div class="info"><b>Bus ID:</b><span>BUS-01</span></div>
+    <div class="info"><b>Latitude:</b><span id="lat">Loading...</span></div>
+    <div class="info"><b>Longitude:</b><span id="lon">Loading...</span></div>
+    <div class="info"><b>Speed:</b><span><span id="speed">--</span> km/h</span></div>
+    <div class="info"><b>Distance:</b><span><span id="distance">0.00</span> km</span></div>
+    <div class="info"><b>Last GPS time:</b><span id="time">--</span></div>
+
+    <div id="status">Connecting to the tracking server...</div>
+  </section>
+
+  <div id="map"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    // ThingSpeak channel configuration.
+    const CHANNEL_ID = "3115935";
+
+    // ThingSpeak free channels generally accept a new write every 15 seconds.
+    // This page checks for new data every 15 seconds.
+    const UPDATE_INTERVAL_MS = 15000;
+
+    // GPS filtering: ignore tiny movements caused by stationary GPS drift.
+    const MIN_MOVEMENT_METERS = 8;
+
+    // Reject clearly unrealistic jumps for a bus.
+    const MAX_BUS_SPEED_KMH = 120;
+
+    const DEFAULT_LOCATION = [16.4736, 79.8798];
+
+    const map = L.map("map").setView(DEFAULT_LOCATION, 15);
+
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19,
+      attribution: "&copy; OpenStreetMap contributors"
+    }).addTo(map);
+
+    const busIcon = L.divIcon({
+      className: "bus-marker",
+      html: '<div style="font-size:28px;line-height:30px;">🚌</div>',
+      iconSize: [32, 32],
+      iconAnchor: [16, 16]
+    });
+
+    const marker = L.marker(DEFAULT_LOCATION, { icon: busIcon }).addTo(map);
+    const routeLine = L.polyline([], {
+      color: "blue",
+      weight: 4,
+      opacity: 0.8
+    }).addTo(map);
+
+    let hasReceivedLocation = false;
+    let lastAcceptedPoint = null;
+    let totalDistanceMeters = 0;
+    let acceptedRoute = [];
+    let isUpdating = false;
+
+    const $ = (id) => document.getElementById(id);
+
+    function toNumber(value) {
+      if (value === null || value === undefined || value === "") return NaN;
+      return Number(value);
+    }
+
+    function isValidCoordinate(lat, lon) {
+      return Number.isFinite(lat) &&
+             Number.isFinite(lon) &&
+             lat >= -90 && lat <= 90 &&
+             lon >= -180 && lon <= 180 &&
+             !(lat === 0 && lon === 0);
+    }
+
+    function distanceBetween(pointA, pointB) {
+      const earthRadius = 6371000;
+      const toRadians = (degrees) => degrees * Math.PI / 180;
+
+      const lat1 = toRadians(pointA.lat);
+      const lat2 = toRadians(pointB.lat);
+      const deltaLat = toRadians(pointB.lat - pointA.lat);
+      const deltaLon = toRadians(pointB.lon - pointA.lon);
+
+      const a =
+        Math.sin(deltaLat / 2) ** 2 +
+        Math.cos(lat1) * Math.cos(lat2) *
+        Math.sin(deltaLon / 2) ** 2;
+
+      return 2 * earthRadius * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    }
+
+    function updateDistanceAndRoute(feeds) {
+      // Rebuild from the downloaded feed history so refreshing the page
+      // does not reset the displayed distance.
+      let distanceMeters = 0;
+      let previous = null;
+      const route = [];
+
+      for (const feed of feeds) {
+        const lat = toNumber(feed.field1);
+        const lon = toNumber(feed.field2);
+        const timestamp = Date.parse(feed.created_at);
+
+        if (!isValidCoordinate(lat, lon) || !Number.isFinite(timestamp)) {
+          continue;
+        }
+
+        const point = { lat, lon, timestamp };
+
+        if (previous) {
+          const segmentMeters = distanceBetween(previous, point);
+          const elapsedSeconds = (point.timestamp - previous.timestamp) / 1000;
+
+          // Ignore duplicate/out-of-order timestamps.
+          if (elapsedSeconds <= 0) continue;
+
+          // Suppress small GPS drift and reject impossible location jumps.
+          if (segmentMeters < MIN_MOVEMENT_METERS) continue;
+
+          const impliedSpeedKmh = (segmentMeters / elapsedSeconds) * 3.6;
+          if (impliedSpeedKmh > MAX_BUS_SPEED_KMH) continue;
+
+          distanceMeters += segmentMeters;
+        }
+
+        route.push([lat, lon]);
+        previous = point;
+      }
+
+      totalDistanceMeters = distanceMeters;
+      acceptedRoute = route;
+      routeLine.setLatLngs(route);
+
+      if (route.length > 0) {
+        const latestPosition = route[route.length - 1];
+        marker.setLatLng(latestPosition);
+
+        if (!hasReceivedLocation) {
+          map.setView(latestPosition, 16);
+          hasReceivedLocation = true;
+        } else {
+          // Follow the bus without repeatedly resetting the user's zoom.
+          const currentMarkerPosition = marker.getLatLng();
+          if (map.getBounds().contains(currentMarkerPosition)) {
+            // Keep the current map view when the bus is already visible.
+          } else {
+            map.panTo(latestPosition, { animate: true, duration: 0.5 });
+          }
+        }
+      }
+
+      $("distance").textContent = (totalDistanceMeters / 1000).toFixed(2);
+    }
+
+    async function updateMap() {
+      if (isUpdating) return;
+      isUpdating = true;
+      $("status").textContent = "Checking for the latest GPS data...";
+
+      try {
+        const apiUrl =
+          `https://api.thingspeak.com/channels/${CHANNEL_ID}/feeds.json?results=1000`;
+
+        const response = await fetch(apiUrl, { cache: "no-store" });
+
+        if (!response.ok) {
+          throw new Error(`ThingSpeak returned HTTP ${response.status}`);
+        }
+
+        const data = await response.json();
+
+        if (!Array.isArray(data.feeds) || data.feeds.length === 0) {
+          $("status").textContent = "No GPS data is available in this channel yet.";
+          return;
+        }
+
+        // ThingSpeak normally returns feeds in chronological order.
+        const feeds = data.feeds;
+        updateDistanceAndRoute(feeds);
+
+        // Find the newest feed containing valid coordinates.
+        let latest = null;
+        for (let i = feeds.length - 1; i >= 0; i--) {
+          const candidateLat = toNumber(feeds[i].field1);
+          const candidateLon = toNumber(feeds[i].field2);
+
+          if (isValidCoordinate(candidateLat, candidateLon)) {
+            latest = feeds[i];
+            break;
+          }
+        }
+
+        if (!latest) {
+          $("status").textContent = "No valid GPS coordinates found. Check the GPS module and ThingSpeak fields.";
+          return;
+        }
+
+        const lat = toNumber(latest.field1);
+        const lon = toNumber(latest.field2);
+        const speedValue = toNumber(latest.field3);
+        const gpsTime = new Date(latest.created_at);
+
+        $("lat").textContent = lat.toFixed(6);
+        $("lon").textContent = lon.toFixed(6);
+        $("speed").textContent = Number.isFinite(speedValue)
+          ? Math.max(0, speedValue).toFixed(2)
+          : "0.00";
+        $("time").textContent = Number.isNaN(gpsTime.getTime())
+          ? "Unavailable"
+          : gpsTime.toLocaleString();
+
+        const ageSeconds = (Date.now() - gpsTime.getTime()) / 1000;
+        if (Number.isFinite(ageSeconds) && ageSeconds > 120) {
+          $("status").textContent = "Connected, but GPS data is more than 2 minutes old. Check the transmitter.";
+        } else {
+          $("status").textContent = "Live connection active. Last checked: " + new Date().toLocaleTimeString();
+        }
+      } catch (error) {
+        console.error("Bus tracking update failed:", error);
+        $("status").textContent = "Unable to load data. Check your internet connection and ThingSpeak channel.";
+      } finally {
+        isUpdating = false;
+      }
+    }
+
+    updateMap();
+    setInterval(updateMap, UPDATE_INTERVAL_MS);
+  </script>
+</body>
+</html>
